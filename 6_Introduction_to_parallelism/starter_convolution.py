@@ -226,12 +226,33 @@ if NUMBA_AVAILABLE:
 #   2. `histogram_mp_locked`  (5 pts): Shared `hist[256]` WITH `multiprocessing.Lock` -> exact, slow!
 #   3. `histogram_mp_private` (5 pts): Per-worker private `local_hist[256]` merged at end -> exact, fast!
 
+def _hist_broken_worker(  
+    shm_img_name: str,
+    shm_hist_name: str,     #Defines the worker function that receives the names of the shared memory blocks, 
+    shape: tuple[int, int], #the image dimensions, and the start/end rows this worker must count.    
+    r_start: int,
+    r_end: int,
+) -> None:
+    shm_img = shared_memory.SharedMemory(name=shm_img_name)     #Connects this child process to the existing shared image memory and 
+    shm_hist = shared_memory.SharedMemory(name=shm_hist_name)   #shared histogram memory using their string names.
+    try:
+        img_view = np.ndarray(shape, dtype=np.float64, buffer=shm_img.buf)      #Wraps the raw shared memory bytes as normal NumPy arrays so we can index
+        hist_view = np.ndarray((256,), dtype=np.int64, buffer=shm_hist.buf)     #without copying anything.
+        _, W = shape                                                #Extracts the image width W and loops through every pixel (r, c) 
+        for r in range(r_start, r_end):                             #inside this worker's assigned row slice.
+            for c in range(W):                                      #Converts the pixel's brightness into a whole number bin b between 0 and 255,
+                b = max(0, min(255, int(img_view[r, c] * 255.0)))   #then adds 1 to the shared bucket without a lock—causing processes to overwrite each other's counts.
+                hist_view[b] += 1  # UNSAFE: data race!
+    finally:
+        shm_img.close()                                             #Safely detaches this child process from both shared memory blocks before the worker exits.
+        shm_hist.close()
+
 def histogram_sequential(img: np.ndarray) -> np.ndarray:
-    """Reference single-core 256-bin brightness histogram."""
-    hist = np.zeros(256, dtype=np.int64)
+    """Reference single-core 256-bin brightness histogram."""    
+    hist = np.zeros(256, dtype=np.int64)                        
     H, W = img.shape
-    for r in range(H):
-        for c in range(W):
+    for r in range(H):                                           
+        for c in range(W):                                          
             b = max(0, min(255, int(img[r, c] * 255.0)))
             hist[b] += 1
     return hist
@@ -244,18 +265,124 @@ def histogram_mp_broken(img: np.ndarray, num_workers: int = 4) -> np.ndarray:
     `hist[b] += 1` WITHOUT any lock. Observe that `hist.sum() < H * W` (lost updates!).
     """
     # TODO (Optional Bonus Part 1): Implement unsynchronized multi-process histogram
-    raise NotImplementedError("Optional Bonus Part 1: Implement histogram_mp_broken")
+    H, _ = img.shape                                                #Gets the image height H, splits all rows into 4 equal slices,
+    chunks = make_row_chunks(num_workers, start_row=0, end_row=H)   #and calculates how many bytes 256 integer bins need (256 * 8 = 2,048 bytes).
+    hist_bytes = 256 * np.dtype(np.int64).itemsize
 
+    shm_img = shared_memory.SharedMemory(create=True, size=img.nbytes)  #Asks the Operating System to create two brand-new blocks of shared RAM:
+    shm_hist = shared_memory.SharedMemory(create=True, size=hist_bytes) #one big enough for the image and one for the 256-bin histogram.
+    try:
+        img_buf = np.ndarray(img.shape, dtype=np.float64, buffer=shm_img.buf)   #Creates NumPy views for both shared RAM blocks, copies the input 
+        hist_buf = np.ndarray((256,), dtype=np.int64, buffer=shm_hist.buf)      #image into img_buf, and sets all 256 histogram bins to 0.
+        np.copyto(img_buf, img)
+        hist_buf.fill(0)
+
+        processes = [
+            Process(
+                target=_hist_broken_worker,                             #Prepares 4 separate OS processes, giving each one the shared memory names 
+                args=(shm_img.name, shm_hist.name, img.shape, r0, r1),  #and its assigned (r0, r1) row range.
+            )
+            for r0, r1 in chunks
+        ]
+        for p in processes:                                             #Starts all 4 processes, waits for them to finish, and then copies 
+            p.start()                                                   #the final histogram from shared memory into a normal NumPy array to return.
+        for p in processes:
+            p.join()
+        return hist_buf.copy()
+    finally:
+        shm_img.close()
+        shm_img.unlink()                                                #Cleans up the shared memory blocks so they don't leak after the function exits.
+        shm_hist.close()                                                
+        shm_hist.unlink()
+
+        
+    raise NotImplementedError("Optional Bonus Part 1: Implement histogram_mp_broken")
+def _hist_locked_worker(
+    shm_img_name: str,
+    shm_hist_name: str,
+    shape: tuple[int, int],
+    lock: Lock,
+    r_start: int,
+    r_end: int,
+) -> None:
+    shm_img = shared_memory.SharedMemory(name=shm_img_name)
+    shm_hist = shared_memory.SharedMemory(name=shm_hist_name)
+    try:
+        img_view = np.ndarray(shape, dtype=np.float64, buffer=shm_img.buf)
+        hist_view = np.ndarray((256,), dtype=np.int64, buffer=shm_hist.buf)
+        _, W = shape
+        for r in range(r_start, r_end):
+            for c in range(W):
+                b = max(0, min(255, int(img_view[r, c] * 255.0)))
+                with lock:                                              #Forces each worker to grab the lock before add 1 to the shared histogramm bin,
+                    hist_view[b] += 1  # SAFE: protected by lock!       #and release the lock afterward, ensuring that only one process can modify the histogram at a time.
+    finally:
+        shm_img.close()
+        shm_hist.close()
 
 def histogram_mp_locked(img: np.ndarray, num_workers: int = 4) -> np.ndarray:
     """Optional Bonus Part 2 (5 pts): Shared `hist[256]` protected by `multiprocessing.Lock`.
-
+    
     Pass a `Lock()` to each worker so `with lock: hist[b] += 1` is atomic.
     Verify `np.array_equal(hist, ref_hist)` and measure the lock contention slowdown!
     """
     # TODO (Optional Bonus Part 2): Implement lock-protected multi-process histogram
+    H, _ = img.shape
+    chunks = make_row_chunks(num_workers, start_row=0, end_row=H)
+    hist_bytes = 256 * np.dtype(np.int64).itemsize
+    lock = Lock()                                                       #Creates an OS padlock so only one process can touch the shared
+                                                                        #histogram at a time.
+    shm_img = shared_memory.SharedMemory(create=True, size=img.nbytes)
+    shm_hist = shared_memory.SharedMemory(create=True, size=hist_bytes)
+    try:
+        img_buf = np.ndarray(img.shape, dtype=np.float64, buffer=shm_img.buf)
+        hist_buf = np.ndarray((256,), dtype=np.int64, buffer=shm_hist.buf)
+        np.copyto(img_buf, img)
+        hist_buf.fill(0)
+
+        processes = [
+            Process(
+                target=_hist_locked_worker,
+                args=(shm_img.name, shm_hist.name, img.shape, lock, r0, r1),
+            )
+            for r0, r1 in chunks
+        ]
+        for p in processes:
+            p.start()
+        for p in processes:
+            p.join()
+        return hist_buf.copy()
+    finally:
+        shm_img.close()
+        shm_img.unlink()
+        shm_hist.close()
+        shm_hist.unlink()
     raise NotImplementedError("Optional Bonus Part 2: Implement histogram_mp_locked")
 
+def _hist_private_worker(
+    shm_img_name: str,
+    shm_local_hist_name: str,                                   #Defines the worker function that receives the names of the shared memory blocks,
+    shape: tuple[int, int],
+    num_workers: int,
+    worker_id: int,
+    r_start: int,
+    r_end: int,
+) -> None:
+    shm_img = shared_memory. SharedMemory(name=shm_img_name)            #Connects this child process to the shared image memory and the shared table
+    shm_partials = shared_memory.SharedMemory(name=shm_local_hist_name) #where each worker will write its private histogram.
+    try:
+        img_view = np.ndarray(shape, dtype=np.float64, buffer=shm_img.buf)      #Wraps the raw shared memory bytes as normal NumPy arrays so we can index without copying anything.
+        partials_view = np.ndarray((num_workers, 256), dtype=np.int64, buffer=shm_partials.buf)
+        local_hist = np.zeros(256, dtype=np.int64)
+        _, W = shape
+        for r in range(r_start, r_end):                                 #Creates a private bin array for the worker's own private memory
+            for c in range(W):                                          #and tallies its assigned rows with zero locks and waiting.
+                b = max(0, min(255, int(img_view[r, c] * 255.0)))
+                local_hist[b] += 1
+        partials_view[worker_id, :] = local_hist
+    finally:                                                            #Copies this worker's private histogram into the shared memory table at the row corresponding to its worker_id, 
+        shm_img.close()                                                 #and safely detaches from both shared memory blocks before exiting.
+        shm_partials.close()
 
 def histogram_mp_private(img: np.ndarray, num_workers: int = 4) -> np.ndarray:
     """Optional Bonus Part 3 (5 pts): Lock-free privatization across `num_workers` processes.
@@ -266,7 +393,40 @@ def histogram_mp_private(img: np.ndarray, num_workers: int = 4) -> np.ndarray:
     The main process sums across `axis=0` after joining all workers.
     """
     # TODO (Optional Bonus Part 3): Implement lock-free privatized multi-process histogram
+    H, _ = img.shape
+    chunks = make_row_chunks(num_workers, start_row=0, end_row=H)
+    partials_bytes = num_workers * 256 * np.dtype(np.int64).itemsize                    #Allocates a shared RAM block large enough to hold all worker's private histograms.
+
+    shm_img = shared_memory.SharedMemory(create=True, size=img.nbytes)
+    shm_partials = shared_memory.SharedMemory(create=True, size=partials_bytes)
+    try:
+        img_buf = np.ndarray(img.shape, dtype=np.float64, buffer=shm_img.buf)
+        partials_buf = np.ndarray((num_workers, 256), dtype=np.int64, buffer=shm_partials.buf)
+        np.copyto(img_buf, img)
+        partials_buf.fill(0)
+
+        processes = [
+            Process(
+                target=_hist_private_worker,                                                #Uses enumerate to pair each chunk with its worker ID and prepares the 4 processes.
+                args=(shm_img.name, shm_partials.name, img.shape, num_workers, i, r0, r1),
+            )
+            for i, (r0, r1) in enumerate(chunks)
+        ]
+        for p in processes:                                         #Runs all 4 processes in parallel, waits for them to finish, 
+            p.start()                                               #adds the 4 rows together vertically into a single 256-bin array,
+        for p in processes:                                         #and returns the exact answer without any locks or lost updates.
+            p.join()
+
+        # Sum across workers to get final histogram
+        final_hist = np.sum(partials_buf, axis=0)
+        return final_hist
+    finally:
+        shm_img.close()
+        shm_img.unlink()
+        shm_partials.close()
+        shm_partials.unlink()
     raise NotImplementedError("Optional Bonus Part 3: Implement histogram_mp_private")
+
 
 
 # ==============================================================================
